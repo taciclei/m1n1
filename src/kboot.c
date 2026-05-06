@@ -2875,8 +2875,13 @@ int kboot_boot(void *kernel)
 
     next_stage.entry = kernel;
     next_stage.args[0] = (u64)dt;
-    next_stage.args[1] = 0;
-    next_stage.args[2] = 0;
+    /* TritOS extension: pass the original Apple Device Tree (ADT) pointer
+     * in arg[1] alongside the converted Linux FDT in arg[0]. Standard
+     * Linux kernels ignore extra args. TritOS's boot path checks
+     * !is_kboot before dereferencing arg[1] (commit 2026-05-06) so
+     * even if Linux's loader puts something else there it won't fault. */
+    next_stage.args[1] = (u64)adt;
+    next_stage.args[2] = (u64)cur_boot_args.devtree_size;
     next_stage.args[3] = 0;
     next_stage.args[4] = 0;
     next_stage.restore_logo = false;
