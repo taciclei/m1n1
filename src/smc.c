@@ -179,3 +179,33 @@ int smc_write_u32(smc_dev_t *smc, u32 key, u32 value)
 
     return smc_cmd(smc, msg);
 }
+
+/* TRITOS: read a ≤4-byte SMC key (e.g. a gPxx GPIO) inline. Returns the SMC
+ * result code (0 = OK) and stores the SMC_RESULT_VALUE in *value. Mirrors
+ * smc_cmd but captures the reply payload, which smc_cmd discards. Used to
+ * verify a pwren GPIO write actually took (read gP0d back after writing). */
+int smc_read_u32(smc_dev_t *smc, u32 key, u32 *value)
+{
+    u64 msg = FIELD_PREP(SMC_MSG_TYPE, SMC_READ_KEY);
+    msg |= FIELD_PREP(SMC_WRITE_KEY_SIZE, sizeof(u32));
+    msg |= FIELD_PREP(SMC_WRITE_KEY_KEY, key);
+
+    u8 id = smc->msgid++ & 0xF;
+    assert(!smc->outstanding[id]);
+    smc->outstanding[id] = true;
+    msg |= FIELD_PREP(SMC_MSG_ID, id);
+
+    smc_send(smc, msg);
+    while (smc->outstanding[id])
+        smc_work(smc);
+
+    u64 result = smc->ret[id];
+    u32 ret = FIELD_GET(SMC_RESULT_RESULT, result);
+    if (ret) {
+        printf("SMC: read_u32[0x%x] failed: %u\n", id, ret);
+        return ret;
+    }
+    if (value)
+        *value = FIELD_GET(SMC_RESULT_VALUE, result);
+    return 0;
+}

@@ -2,6 +2,8 @@
 
 #include <stdint.h>
 
+#include "../build/build_cfg.h"
+
 #include "kboot.h"
 #include "adt.h"
 #include "assert.h"
@@ -2490,6 +2492,7 @@ err:
     return ret;
 }
 
+#ifndef RELEASE
 __attribute__((unused)) static int dt_transfer_virtios(void)
 {
     int path[3];
@@ -2559,6 +2562,7 @@ __attribute__((unused)) static int dt_transfer_virtios(void)
 
     return 0;
 }
+#endif
 
 /*
  * Remove unneeded apple,always-on from unused memory channels on T8012.
@@ -2868,6 +2872,21 @@ int kboot_boot(void *kernel)
     usb_init();
     pcie_init();
     dapf_init_all();
+
+    /* TRITOS: after m1n1's full Apple PCIe bring-up, record port0 (WiFi) link
+     * status into the handoff word so the TritOS panel can tell whether m1n1
+     * itself trained the link (the BCM4378 was pre-powered via SMC gP0d in
+     * m1n1_main). port0 ctrl base 0x5_8100_0000, LINKSTS @ +0x208 (bit0=up),
+     * STATUS @ +0x804 (bit0=ready). */
+    {
+        volatile u32 *ho = (volatile u32 *)0x10030010000UL;
+        u32 p0_linksts = read32(0x581000208UL);
+        u32 p0_status = read32(0x581000804UL);
+        ho[4] = 0x4c494e4b; /* "LINK" */
+        ho[5] = p0_linksts;
+        ho[6] = p0_status;
+        printf("TRITOS: post-pcie_init port0 linksts=0x%x status=0x%x\n", p0_linksts, p0_status);
+    }
 
     printf("Setting SMP mode to WFE...\n");
     smp_set_wfe_mode(true);

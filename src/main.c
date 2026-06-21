@@ -21,6 +21,7 @@
 #include "pcie.h"
 #include "pmgr.h"
 #include "sep.h"
+#include "smc.h"
 #include "smp.h"
 #include "string.h"
 #include "uart.h"
@@ -180,6 +181,87 @@ void m1n1_main(void)
 #endif
 
     printf("Initialization complete.\n");
+
+    /* TRITOS: power on the WiFi (BCM4378) + SD-reader PCIe endpoints via the
+     * SMC GPIO rails before chainloading the payload.
+     *
+     * The Asahi apple-pcie driver normally asserts these pwren GPIOs post-init;
+     * m1n1's own pcie_init() does not, and our standalone TritOS payload cannot
+     * reach the SMC itself: the always-on SMC RTKit was already handshaked here
+     * (display_init -> dcp_init -> smc_init), so when TritOS runs the SMC no
+     * longer emits a fresh HELLO and its mailbox stays silent (HW-confirmed
+     * 2026-06-21: 0 reply frames, even after an ASC CPU RUN-toggle reset).
+     *
+     * So do it here, while m1n1's known-good SMC transport is available. The
+     * GPIO output level persists across smc_shutdown()/rtkit_quiesce() (same
+     * pattern m1n1 already uses for DCP HDMI power in dcp.c). Keys are FourCCs:
+     * gP0d = WiFi BCM4378 pwren (PMU GPIO 13), gP1a = SD reader pwren; value
+     * 0x01000001 = drive-high (HW-validated 2026-05-06). */
+    {
+        /* Handoff word at a fixed free-DRAM PA TritOS also reads (just past its
+         * 32 KB BOOT_LOG at 0x10030000000): [magic 'PWRE'|smc_ok|r0|r1]. Lets
+         * the TritOS panel report whether this m1n1 SMC pwren actually ran. */
+        volatile u32 *ho = (volatile u32 *)0x10030010000UL;
+
+        /* Asahi pcie-apple.c order: assert PERST# (reset-gpios) BEFORE powering
+         * the endpoint — PCIe devices sample strap/reset state at power-on, so
+         * powering with reset already released starts them wrong (HW 2026-06-21:
+         * link never trained with pwren-then-reset order). Assert the WiFi/SD
+         * device reset-gpios (SoC pinctrl pin4/pin5, active-low → drive LOW) now;
+         * pcie_init()'s port loop deasserts them after refclk. */
+        {
+            volatile u32 *wifi_rst = (volatile u32 *)0x39b028010UL; /* pin 4 */
+            volatile u32 *sd_rst = (volatile u32 *)0x39b028014UL;   /* pin 5 */
+            u32 v = *wifi_rst;
+            v &= ~0xfu;
+            v |= (1u << 1); /* output, data=0 → LOW = reset asserted */
+            *wifi_rst = v;
+            v = *sd_rst;
+            v &= ~0xfu;
+            v |= (1u << 1);
+            *sd_rst = v;
+        }
+
+        smc_dev_t *smc = smc_init();
+        if (smc) {
+            /* 0x01000001 (Asahi CMD_OUTPUT_HIGH) ACKed but read back 0x0 —
+             * the pin was NOT driven (HW 2026-06-21). m1n1's own dcp.c drives
+             * HDMI power with 0x800001 and that works on real HW, so use that
+             * proven encoding instead. */
+            int r0 = smc_write_u32(smc, 0x67503064 /* "gP0d" */, 0x800001);
+            int r1 = smc_write_u32(smc, 0x67503161 /* "gP1a" */, 0x800001);
+            printf("TRITOS: SMC pwren WiFi(gP0d)=%d SD(gP1a)=%d\n", r0, r1);
+            ho[0] = 0x50575245; /* "PWRE" */
+            ho[1] = 1;
+            ho[2] = (u32)r0;
+            ho[3] = (u32)r1;
+            /* Read gP0d back to confirm the pin is actually driven high (the
+             * write ACKs code=0 but the BCM link never trains — is the rail
+             * really powered?). Store result+value in handoff ho[7]/ho[8]. */
+            u32 gp0d_val = 0xdeadbeef;
+            int rr = smc_read_u32(smc, 0x67503064 /* "gP0d" */, &gp0d_val);
+            printf("TRITOS: SMC readback gP0d rc=%d val=0x%x\n", rr, gp0d_val);
+            ho[7] = (u32)rr;
+            ho[8] = gp0d_val;
+            smc_shutdown(smc);
+            /* Let the BCM4378 power rail settle before kboot's pcie_init()
+             * deasserts PERST# and trains the link (cold devices need a few
+             * tens of ms after pwren). */
+            udelay(100000);
+            /* NB: the WiFi/SD device reset-gpios (SoC pinctrl pin4/pin5,
+             * ACTIVE_LOW) are toggled inside pcie_init()'s per-port sequence
+             * (pcie.c) at the correct point — asserted during port setup, then
+             * deasserted right before PERST#/LTSSM — not here. Releasing them
+             * this early (before refclk) doesn't give the chip a clean reset
+             * pulse and the link stays down. */
+        } else {
+            printf("TRITOS: SMC init failed - WiFi pwren not asserted\n");
+            ho[0] = 0x50575245;
+            ho[1] = 0;
+            ho[2] = 0xffffffff;
+            ho[3] = 0xffffffff;
+        }
+    }
 
     run_actions();
 

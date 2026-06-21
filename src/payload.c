@@ -137,10 +137,21 @@ static void *load_kernel(void *p, size_t size)
 
     assert(size <= kernel->image_size);
 
+    size_t copy_size = size ? size : kernel->image_size;
+
+    /*
+     * TritOS uses res2 as an optional file-size hint: image_size reserves
+     * text+data+bss+stack, while res2 is the number of bytes actually present
+     * in the embedded Image. Without this, inline kernels with large BSS make
+     * m1n1 copy far past the end of the loaded payload blob.
+     */
+    if (!size && kernel->res2 >= sizeof(*kernel) && kernel->res2 <= kernel->image_size)
+        copy_size = kernel->res2;
+
     // If this is an in-line kernel, it's probably not aligned, so we need to make a copy
     if (((u64)kernel) & (KERNEL_ALIGN - 1)) {
         void *new_addr = heapblock_alloc_aligned(kernel->image_size, KERNEL_ALIGN);
-        memcpy(new_addr, kernel, size ? size : kernel->image_size);
+        memcpy(new_addr, kernel, copy_size);
         kernel = new_addr;
     }
 

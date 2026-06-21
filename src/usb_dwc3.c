@@ -1043,6 +1043,45 @@ static void usb_dwc3_handle_event_connect_done(dwc3_dev_t *dev)
     dev->ep0_state = USB_DWC3_EP0_STATE_SETUP_HANDLE;
 }
 
+/* Link-state-change handler. Apple's USB-C suspends idle channels
+ * aggressively; without recovery the EP0 state machine ends up
+ * pinned in a non-IDLE state across the suspend/resume cycle and
+ * subsequent SETUP packets are silently dropped. We treat any
+ * link-state event as a soft re-init of the control endpoint:
+ * clear in-progress flag, re-arm the SETUP TRB, return to the
+ * SETUP_HANDLE state. Bulk pipes recover on their own once a fresh
+ * IN/OUT request lands. Equivalent to what `handle_event_usbrst`
+ * does, scoped to EP0 only (we don't reset the device address or
+ * tear down bulk endpoints — that would be heavy-handed for a mere
+ * suspend/resume).
+ */
+static void usb_dwc3_handle_event_ulstchng(dwc3_dev_t *dev,
+                                           const struct dwc3_event_devt event)
+{
+    /* event.event_info[3:0] is the new link state. We only care about
+     * resume / U0 (active) — others (U1/U2/U3) just track and continue.
+     */
+    u8 link_state = event.event_info & 0xf;
+    usb_debug_printf("link state change: 0x%x\n", link_state);
+
+    /* DSTS.USBLNKST encoding: 0x0 = U0 (active), 0xf = Resume signal.
+     * Treat both as "we may have just woken up" → re-arm EP0 SETUP.
+     */
+    if (link_state == 0x0 || link_state == 0xf) {
+        if (dev->ep0_state != USB_DWC3_EP0_STATE_SETUP_HANDLE) {
+            usb_debug_printf(
+                "ep0 wedged in state %d, soft-resetting to SETUP\n",
+                dev->ep0_state);
+            dev->endpoints[0].xfer_in_progress = false;
+            dev->endpoints[1].xfer_in_progress = false;
+            usb_dwc3_ep_set_stall(dev, 0, 0);
+            usb_dwc3_ep_set_stall(dev, 1, 0);
+            usb_dwc3_start_setup_phase(dev);
+            dev->ep0_state = USB_DWC3_EP0_STATE_SETUP_HANDLE;
+        }
+    }
+}
+
 static void usb_dwc3_handle_event_dev(dwc3_dev_t *dev, const struct dwc3_event_devt event)
 {
     usb_debug_printf("device event: %s (0x%02x)\n", devt_names[event.type], event.type);
@@ -1052,6 +1091,9 @@ static void usb_dwc3_handle_event_dev(dwc3_dev_t *dev, const struct dwc3_event_d
             break;
         case DWC3_DEVT_CONNECTDONE:
             usb_dwc3_handle_event_connect_done(dev);
+            break;
+        case DWC3_DEVT_ULSTCHNG:
+            usb_dwc3_handle_event_ulstchng(dev, event);
             break;
         default:
             usb_debug_printf("unhandled device event: %s (0x%02x)\n", devt_names[event.type],
@@ -1199,9 +1241,18 @@ dwc3_dev_t *usb_dwc3_init(uintptr_t regs, dart_dev_t *dart)
     write32(dev->regs + DWC3_GEVNTSIZ(0), DWC3_EVENT_BUFFERS_SIZE);
     write32(dev->regs + DWC3_GEVNTCOUNT(0), 0);
 
-    /* enable connect, disconnect and reset events */
+    /* enable connect, disconnect, reset, and link-state-change events.
+     * ULSTCNGEN is critical for USB-C suspend/resume cycles: without it
+     * the EP0 state machine wedges in non-IDLE state when macOS link-
+     * suspends an idle CDC pipe. Resume after suspend then leaves EP0
+     * unable to receive new SETUP, so bulk transfers hang silently from
+     * the host. (TritOS dev cycle workaround for the
+     * "USB CDC dies after a few SMP sessions" symptom — see
+     * `m1n1_usb_cdc_root_cause.md`.)
+     */
     write32(dev->regs + DWC3_DEVTEN,
-            DWC3_DEVTEN_DISCONNEVTEN | DWC3_DEVTEN_USBRSTEN | DWC3_DEVTEN_CONNECTDONEEN);
+            DWC3_DEVTEN_DISCONNEVTEN | DWC3_DEVTEN_USBRSTEN |
+            DWC3_DEVTEN_CONNECTDONEEN | DWC3_DEVTEN_ULSTCNGEN);
 
     if (usb_dwc3_ep_command(dev, 0, DWC3_DEPCMD_DEPSTARTCFG, 0, 0, 0)) {
         usb_debug_printf("cannot issue initial DWC3_DEPCMD_DEPSTARTCFG.\n");

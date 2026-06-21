@@ -219,7 +219,7 @@ struct state {
 
 static struct state controllers[NUM_CONTROLLERS];
 
-static int pcie_init_controller(int controller, const char *path)
+static int pcie_init_controller_maybe(int controller, const char *path, bool required)
 {
     struct state *state = &controllers[controller];
     int adt_path[8];
@@ -233,7 +233,10 @@ static int pcie_init_controller(int controller, const char *path)
 
     adt_offset = adt_path_offset_trace(adt, path, adt_path);
     if (adt_offset < 0) {
-        printf("pcie: Error getting node %s\n", path);
+        if (required)
+            printf("pcie: Error getting node %s\n", path);
+        else
+            printf("pcie: optional controller node %s not present\n", path);
         return -1;
     }
 
@@ -517,6 +520,10 @@ static int pcie_init_controller(int controller, const char *path)
 
         printf("pcie: Initializing port %d\n", port);
 
+        /* TRITOS: the endpoint device reset-gpios (SoC pinctrl pin4=wifi,
+         * pin5=sd, active-low) were asserted in m1n1_main BEFORE powering the
+         * chip (Asahi order). They are deasserted below, right before PERST#. */
+
         if (adt_get_reg(adt, adt_path, "reg",
                         port * port_reg_cnt + state->pcie_regs->shared_reg_count,
                         &state->port_base[port], NULL)) {
@@ -637,9 +644,62 @@ static int pcie_init_controller(int controller, const char *path)
             set32(state->port_phy_base[port] + APCIE_PHY_CTRL, 0x400);
 
             set32(state->port_base[port] + APCIE_T602X_PORT_RESET, APCIE_PORT_RESET_DIS);
+            /* TRITOS: Asahi msleep(100) after refclk setup, before deasserting
+             * PERST# (pwren present → 100 ms settle). */
+            if (controller == APCIE && port <= 1)
+                udelay(100000);
         } else {
+            /* TRITOS: per-port PHY refclk handshake. Asahi pcie-apple.c does
+             * this (apple_pcie_setup_refclk) for EVERY port, but m1n1's T6001
+             * port path skips it (the CLK0/1 REQ→ACK block above is T602X/T8122
+             * only). Normally Linux's apple-pcie driver runs it — without Linux
+             * the WiFi port PHY is never clocked, so the BCM4387 link never
+             * trains (HW 2026-06-21: linksts bit0=0, bus1.vid=0xffffffff despite
+             * pwren+reset OK). APCIE_PHY_CTRL @ port_phy_base, same regs/bits as
+             * the T602X block: CLK0 REQ→ACK, CLK1 REQ→ACK, then REFCLKEN
+             * (0x200|0x400 = bits 9,10). RC-level PHYIF is already RUN-locked. */
+            if (controller == APCIE && port <= 1) {
+                volatile u32 *ho = (volatile u32 *)0x10030010000UL;
+                u32 ack = 0;
+                set32(state->port_phy_base[port] + APCIE_PHY_CTRL, APCIE_PHY_CTRL_CLK0REQ);
+                if (poll32(state->port_phy_base[port] + APCIE_PHY_CTRL, APCIE_PHY_CTRL_CLK0ACK,
+                           APCIE_PHY_CTRL_CLK0ACK, 50000))
+                    ack |= 1; /* clk0 ack timeout */
+                set32(state->port_phy_base[port] + APCIE_PHY_CTRL, APCIE_PHY_CTRL_CLK1REQ);
+                if (poll32(state->port_phy_base[port] + APCIE_PHY_CTRL, APCIE_PHY_CTRL_CLK1ACK,
+                           APCIE_PHY_CTRL_CLK1ACK, 50000))
+                    ack |= 2; /* clk1 ack timeout */
+                set32(state->port_phy_base[port] + APCIE_PHY_CTRL, 0x200);
+                set32(state->port_phy_base[port] + APCIE_PHY_CTRL, 0x400);
+                if (port == 0) {
+                    ho[11] = 0x52434c4b;                                             /* "RCLK" */
+                    ho[12] = ack;                                                    /* 0 = both ACKed */
+                    ho[13] = read32(state->port_phy_base[port] + APCIE_PHY_CTRL);    /* final PHY_CTRL */
+                }
+                udelay(100000); /* Asahi msleep(100) after refclk, pre-PERST deassert */
+            }
             /* PERSTN */
             set32(state->port_base[port] + APCIE_PORT_RESET, APCIE_PORT_RESET_DIS);
+        }
+
+        /* TRITOS: deassert the endpoint device reset-gpios (release the chip
+         * from RESET) now that refclk + PERST# register are set up — drive the
+         * pinctrl pin HIGH (active-low PERST# released). Then hold 100 ms (Asahi
+         * msleep(100), PCIe CEM r5.0 §2.9.2) before polling link. */
+        if (controller == APCIE && port <= 1) {
+            volatile u32 *rg = (volatile u32 *)(0x39b028000UL + (4 + port) * 4);
+            u32 v = *rg;
+            v &= ~0xeu;
+            v |= (1u << 1) | 1u; /* output, data=1 → physical HIGH = released */
+            *rg = v;
+            udelay(100000);
+            /* Verify the pinctrl write actually took (is 0x39b028000 mapped &
+             * writable in m1n1?). Read back into handoff ho[9..10] for port0. */
+            if (port == 0) {
+                volatile u32 *ho = (volatile u32 *)0x10030010000UL;
+                ho[9] = 0x47504958; /* "GPIX" */
+                ho[10] = *rg;
+            }
         }
 
         if (poll32(state->port_base[port] + APCIE_PORT_STATUS, APCIE_PORT_STATUS_RUN,
@@ -772,6 +832,16 @@ static int pcie_init_controller(int controller, const char *path)
     return 0;
 }
 
+static int pcie_init_controller(int controller, const char *path)
+{
+    return pcie_init_controller_maybe(controller, path, true);
+}
+
+static int pcie_init_controller_optional(int controller, const char *path)
+{
+    return pcie_init_controller_maybe(controller, path, false);
+}
+
 int pcie_init(void)
 {
     bool success = false;
@@ -780,8 +850,8 @@ int pcie_init(void)
         return 0;
 
     success |= pcie_init_controller(APCIE, "/arm-io/apcie") == 0;
-    success |= pcie_init_controller(APCIE_GE0, "/arm-io/apcie-ge0") == 0;
-    success |= pcie_init_controller(APCIE_GE1, "/arm-io/apcie-ge1") == 0;
+    success |= pcie_init_controller_optional(APCIE_GE0, "/arm-io/apcie-ge0") == 0;
+    success |= pcie_init_controller_optional(APCIE_GE1, "/arm-io/apcie-ge1") == 0;
 
     if (success)
         pcie_initialized = true;
