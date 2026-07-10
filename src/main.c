@@ -141,6 +141,14 @@ void run_actions(void)
 
 void m1n1_main(void)
 {
+    /* TRITOS 2026-07-08: the framebuffer SCREEN PROBE that used to sit here was
+     * removed — it wrote ~8M pixels to cur_boot_args.video.base BEFORE mmu_init
+     * (an unconfirmed mapping at that point) and, being uncached + unflushed,
+     * was invisible anyway. Observability now comes from the UART: the printf
+     * below is m1n1's first output byte on /arm-io/uart0 (macvdmtool serial on
+     * an M1/M2 host, or the multi-HPM-patched build on the M4). If a capture
+     * shows this banner, m1n1_main() was reached; if not, the crash is in
+     * start.S/start.c before here. */
     printf("\n\nm1n1 %s\n", m1n1_version);
     printf("Copyright The Asahi Linux Contributors\n");
     printf("Licensed under the MIT license\n\n");
@@ -182,6 +190,32 @@ void m1n1_main(void)
 
     printf("Initialization complete.\n");
 
+    /* TRITOS: hand the ACTIVE framebuffer (m1n1's own scanout — where this very
+     * log is shown) to the chainloaded payload via a fixed DRAM word. The
+     * payload's FDT parse of /chosen/framebuffer comes back empty on this path,
+     * so this direct handoff is the reliable source. Layout @ 0x10030020000
+     * (clear of BOOT_LOG @ ...00000 and the WiFi handoff @ ...10000):
+     *   [0]=magic 'FBHO'  [1]=base  [2]=stride  [3]=width  [4]=height */
+    {
+        /* TRITOS 2026-07-08: keep the printf (logs the real scanout base to the
+         * UART console), but GUARD the raw write to 0x10030020000 — if that high
+         * DRAM address isn't mapped in m1n1's early tables on the cold coih boot
+         * (iBoot-loaded, not m1n1_load.py), the write faults → m1n1 crashes →
+         * Apple-logo loop. This + the disabled reset-gpios MMIO neutralises ALL
+         * pre-run_actions raw writes our fork added on top of stock m1n1. */
+        printf("TRITOS: FB handoff base=0x%lx stride=0x%lx %lux%lu\n",
+               cur_boot_args.video.base, cur_boot_args.video.stride,
+               cur_boot_args.video.width, cur_boot_args.video.height);
+        if (0) {
+            volatile u64 *fbho = (volatile u64 *)0x10030020000UL;
+            fbho[0] = 0x4F484246UL; /* 'FBHO' */
+            fbho[1] = cur_boot_args.video.base;
+            fbho[2] = cur_boot_args.video.stride;
+            fbho[3] = cur_boot_args.video.width;
+            fbho[4] = cur_boot_args.video.height;
+        }
+    }
+
     /* TRITOS: power on the WiFi (BCM4378) + SD-reader PCIe endpoints via the
      * SMC GPIO rails before chainloading the payload.
      *
@@ -209,12 +243,20 @@ void m1n1_main(void)
          * link never trained with pwren-then-reset order). Assert the WiFi/SD
          * device reset-gpios (SoC pinctrl pin4/pin5, active-low → drive LOW) now;
          * pcie_init()'s port loop deasserts them after refclk. */
-        {
+        /* TRITOS 2026-07-08: DISABLED — this raw MMIO to the PCIe/GPIO pinctrl
+         * (0x39b028010) runs BEFORE run_actions/pcie_init, i.e. before that
+         * power domain is brought up. On the cold coih boot (iBoot-loaded, not
+         * m1n1_load.py) it faults → m1n1 crashes → endless Apple-logo loop
+         * (HW 2026-07-08: both combined + stage1 coih builds looped invisibly;
+         * stock Asahi m1n1 boots fine as coih — this fork-only WiFi hook was
+         * the difference). WiFi is optional for bringing TritOS up; re-enable
+         * only after pcie_init has powered the domain. */
+        if (0) {
             volatile u32 *wifi_rst = (volatile u32 *)0x39b028010UL; /* pin 4 */
             volatile u32 *sd_rst = (volatile u32 *)0x39b028014UL;   /* pin 5 */
             u32 v = *wifi_rst;
             v &= ~0xfu;
-            v |= (1u << 1); /* output, data=0 → LOW = reset asserted */
+            v |= (1u << 1);
             *wifi_rst = v;
             v = *sd_rst;
             v &= ~0xfu;
@@ -222,7 +264,11 @@ void m1n1_main(void)
             *sd_rst = v;
         }
 
-        smc_dev_t *smc = smc_init();
+        /* TRITOS: smc_init() re-handshake hangs the boot (RTKit MMIO fault)
+         * on T6001, freezing m1n1 before kboot → proxy fallback. Disabled for
+         * the no-WiFi standalone boot; restore smc_init() for WiFi bring-up.
+         * The PCIe-optional + payload big-BSS + reset-gpio patches are kept. */
+        smc_dev_t *smc = NULL;
         if (smc) {
             /* 0x01000001 (Asahi CMD_OUTPUT_HIGH) ACKed but read back 0x0 —
              * the pin was NOT driven (HW 2026-06-21). m1n1's own dcp.c drives
@@ -275,10 +321,15 @@ void m1n1_main(void)
     exception_shutdown();
 #ifndef BRINGUP
     usb_iodev_shutdown();
-    display_shutdown(DCP_SLEEP_IF_EXTERNAL);
-#ifdef USE_FB
-    fb_shutdown(next_stage.restore_logo);
-#endif
+    /* TRITOS: do NOT shut down the display/framebuffer before vectoring. The
+     * chainloaded TritOS writes directly to the active scanout buffer and does
+     * not re-init the DCP; if we sleep the DCP / tear down the FB here, the
+     * panel freezes on m1n1's last frame and TritOS's output (console + USB-C
+     * scan) is written to FB memory that is no longer scanned out = invisible.
+     * Keeping the display live is exactly what proxy mode does (where TritOS
+     * output WAS visible). */
+    /* display_shutdown(DCP_SLEEP_IF_EXTERNAL); */
+    /* fb_shutdown(next_stage.restore_logo); */
     mmu_shutdown();
 #endif
 

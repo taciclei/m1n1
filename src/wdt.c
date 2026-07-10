@@ -28,9 +28,11 @@ void wdt_disable(void)
 
     printf("WDT registers @ 0x%lx\n", wdt_base);
 
+    /* Proxy debug build: DISABLE the watchdog so m1n1 proxy waits indefinitely
+     * for the M4 to connect over USB-CDC (no premature reset during debug). */
     write32(wdt_base + WDT_CTL, 0);
 
-    printf("WDT disabled\n");
+    printf("WDT disabled (proxy debug)\n");
 }
 
 void wdt_reboot(void)
